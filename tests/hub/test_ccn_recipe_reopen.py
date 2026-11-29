@@ -5,6 +5,7 @@ changed cut, render, export, review, approve and the report. Plus the classifica
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import json
 import re
@@ -37,6 +38,7 @@ from aar.recipes.ccn import CCN_LONGFORM
 from aar.recipes.ccn.faults import (
     PLAN_LAYOUT_CODES,
     RENDER_PLAN_CODES,
+    encoded_peak_not_held,
     qa_failure_upstream,
     upstream_failure,
 )
@@ -415,3 +417,64 @@ def test_a_qa_check_that_could_not_run_is_retried_not_reopened(
     work(env)
     again = latest(env, run, "render")
     assert (again.attempt, again.status) == (2, "done")
+
+
+# -- the render could not hold the encoded true peak: the render's, never the cut's -----------
+
+
+def test_only_a_render_that_gave_up_on_the_encoded_peak_is_flagged() -> None:
+    assert encoded_peak_not_held({"encoded": {"met": False, "encodes": 3}}) is True
+    assert encoded_peak_not_held({"encoded": {"met": True, "encodes": 2}}) is False
+    assert encoded_peak_not_held({"encoded": {"met": None, "encodes": 0}}) is False  # silent
+    assert encoded_peak_not_held({"encoded": None}) is False
+    assert encoded_peak_not_held({}) is False and encoded_peak_not_held(None) is False
+
+
+@needs_ffmpeg
+def test_a_render_that_cannot_hold_the_encoded_peak_is_not_put_on_the_cut(
+    ccn_env: CcnEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The encoder overshoots whatever ceiling the render limits to (faked: every encode of the
+    sound measures +0.4 dBTP with 2 clipped samples, as the second run of a long live recording
+    did, and QA measures that true peak too), so after its passes the render gives up and QA fails
+    the file. No change to the cut lowers what the encoder adds: the failure is not marked
+    upstream, it says what was measured, and the hint names the render's settings and the retry."""
+    env = ccn_env
+    show = env.show("cam-a.mov", words=WORDS[13:], room=False)
+    run = make_run(env, env.params(show), key="peak")
+    start(env, run, "peak")
+    work(env)
+    render_module = importlib.import_module("aar.plan.render")
+    qa_module = importlib.import_module("aar.qa.check")
+    real_measure = qa_module.measure_audio
+    encodes: list[Path] = []
+
+    def overshoots(path: Path, *args: object, **kwargs: object) -> dict[str, float | int]:
+        encodes.append(path)
+        return {"true_peak_dbtp": 0.4, "sample_peak_dbfs": 0.0, "clipped_samples": 2}
+
+    def qa_measures_it(*args: object, **kwargs: object) -> object:
+        measured = real_measure(*args, **kwargs)  # type: ignore[arg-type]
+        loudness = dataclasses.replace(measured.loudness, true_peak_dbtp=0.4)
+        return dataclasses.replace(measured, loudness=loudness)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(render_module, "measure_encoded", overshoots)
+        patch.setattr(qa_module, "measure_audio", qa_measures_it)
+        agent_cut(env, run, keep=HEARD_LAST, key="c1")
+        work(env)
+    assert len(encodes) == 3 and len(set(encodes)) == 3  # the ccn profile's three encodes
+    render = latest(env, run, "render")
+    assert render.status == "failed" and render.result_error["code"] == "qa_failed"
+    message = render.result_error["message"]
+    assert "loudness (fail)" in message and "could not hold the encoded sound" in message
+    assert "0.40 dBTP" in message and "3 encode(s)" in message and "2 clipped" in message
+    assert render.upstream is False and "upstream" not in render.result_error
+    hint = render.result_error["fix_hint"]
+    assert "encoded_peak_passes" in hint and "recipe_retry render" in hint
+    assert "recipe_reopen" not in hint
+    actions = status_view(env.hub.log, run)["next_actions"]
+    assert [a.get("tool") for a in actions if a["step_id"] == "render"] == ["recipe_retry"]
+    with pytest.raises(WriteError) as refused:
+        recipe_reopen(env.hub.log, run, "cut", AGENT, idempotency_key="peak-re1")
+    assert refused.value.code == "no_upstream_failure"

@@ -248,8 +248,25 @@ class RenderSettings(_Settings):
         default=0.5,
         ge=0,
         le=3,
-        description="Headroom below [qa] true_peak_max_dbtp the audio is processed to, so the AAC "
-        "encode stays under the maximum.",
+        description="Headroom below [qa] true_peak_max_dbtp the audio is processed to first, so "
+        "the AAC encode usually stays under the maximum (encoded_peak_passes makes sure).",
+    )
+    encoded_peak_passes: int = Field(
+        default=3,
+        ge=1,
+        le=6,
+        description="The sound is encoded at most this many times. After each encode its true "
+        "peak and clipped samples are measured as QA measures them; while they are over [qa] "
+        "true_peak_max_dbtp (or a sample clips), the limiter's ceiling is lowered by the "
+        "overshoot plus encoded_peak_step_db and only the sound is processed and encoded again "
+        "(the picture is copied). 1 measures once and never encodes again.",
+    )
+    encoded_peak_step_db: float = Field(
+        default=0.3,
+        ge=0,
+        le=3,
+        description="Extra headroom taken off the ceiling, beyond the measured overshoot, at "
+        "each new encode of the sound.",
     )
     limiter_attack_ms: float = Field(default=5.0, ge=0.1, le=80)
     limiter_release_ms: float = Field(default=50.0, ge=1, le=8000)

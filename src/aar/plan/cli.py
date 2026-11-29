@@ -913,6 +913,19 @@ def _render_refusal(exc: RenderError, as_json: bool) -> int:
     return code
 
 
+def _encoded_peak_lines(encoded: dict[str, Any] | None) -> list[str]:
+    """The encoded sound's true peak against the maximum, and how many encodes it took."""
+    if not encoded or not encoded.get("encodes"):
+        return []
+    peak = encoded.get("true_peak_dbtp")
+    shown = "not measured" if peak is None else f"{peak:.2f} dBTP"
+    held = {True: "held", False: "NOT held"}.get(encoded.get("met"), "not checked")
+    return [
+        f"true peak: encoded {shown} (max {encoded['max_dbtp']:g}), {held} after "
+        f"{encoded['encodes']} encode(s), limiter ceiling {encoded['ceiling_dbtp']:g} dBTP"
+    ]
+
+
 def _render_text(report: dict[str, Any], out: Path, report_file: Path) -> str:
     timeline = report["timeline"]
     loud = report["loudness"]
@@ -929,6 +942,7 @@ def _render_text(report: dict[str, Any], out: Path, report_file: Path) -> str:
         f"loudness: {loud['method']} to {loud['target_lufs']:g} LUFS"
         + (f" -> {measured:g} LUFS" if measured is not None else "")
         + (f" ({loud['note']})" if loud.get("note") else ""),
+        *_encoded_peak_lines(loud.get("encoded")),
         f"qa: {qa['status']}"
         + (f" (unchecked: {', '.join(qa['unchecked'])})" if qa.get("unchecked") else ""),
         *(
