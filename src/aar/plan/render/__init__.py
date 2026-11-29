@@ -19,8 +19,12 @@ and renders it in a work dir beside the output:
    ProRes 422 HQ in a .mov when ``[render] master_codec`` says so. The joined stream's timestamps
    are put back on the exact frame grid (``setts``), so the join is one continuous stream; the file
    is checked for its exact frame count, strictly increasing DTS and the sound;
-5. :func:`aar.qa.check` on the result with the plan's kind;
-6. the file and its report (``<stem>.render.json``) placed as one pair by S18's pair writer.
+5. the encoded sound's true peak and clipped samples, measured as QA measures them: while they
+   are over ``[qa] true_peak_max_dbtp`` the sound is limited lower and encoded again into the
+   joined picture by stream copy (:func:`_hold_encoded_peak`, at most ``[render]
+   encoded_peak_passes`` encodes; the picture is never encoded again);
+6. :func:`aar.qa.check` on the result with the plan's kind;
+7. the file and its report (``<stem>.render.json``) placed as one pair by S18's pair writer.
 
 The work dir is removed afterwards, on success and failure. Every ffmpeg call has a timeout
 scaled to the source it decodes, passes argument lists only, and keeps a bounded stderr tail.
@@ -85,7 +89,14 @@ from aar.plan.render.graph import (
     sum_graph,
     video_graph,
 )
-from aar.plan.render.loudness import normalize
+from aar.plan.render.loudness import (
+    EncodedPeak,
+    LoudnessResult,
+    encoded_within,
+    measure_encoded,
+    next_ceiling,
+    normalize,
+)
 from aar.plan.render.media import HubSource, resolve_source, used_source_ids
 from aar.plan.render.report import not_rendered, notes, rendered
 from aar.plan.render.runner import BASE_ARGS, run_ffmpeg
@@ -681,6 +692,118 @@ def _join(
     )
 
 
+def _remux_sound(
+    src: Path,
+    wav: Path,
+    codec: Codec,
+    container: str,
+    fps: Any,
+    settings: Any,
+    timeline_s: Fraction,
+    out: Path,
+    work: Path,
+    stage: str,
+) -> None:
+    """``out``: ``src``'s picture by stream copy (its timestamps as :func:`_join` set them) with
+    ``wav`` encoded as its sound, muxed as the join muxes it."""
+    run_ffmpeg(
+        [
+            *("-v", "error", "-y", "-i", src.name, "-i", wav.name),
+            *("-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", *codec.audio),
+            *("-movflags", "+faststart", "-video_track_timescale", str(_track_timescale(fps))),
+            *("-movie_timescale", str(SAMPLE_RATE), "-f", container, out.name),
+        ],
+        stage,
+        _timeout(settings, [timeline_s]),
+        work,
+    )
+
+
+def _hold_encoded_peak(
+    loudness: LoudnessResult,
+    rendered: Path,
+    *,
+    kind: str,
+    profile: Profile,
+    codec: Codec,
+    container: str,
+    fps: Any,
+    samples: int,
+    frames: int,
+    timeline_s: Fraction,
+    work: Path,
+) -> Path:
+    """The joined file whose encoded sound is at or under ``[qa] true_peak_max_dbtp`` with no
+    clipped sample, as QA measures it, or the last try after ``[render] encoded_peak_passes``
+    encodes (``loudness.encoded.met`` False; QA then fails it). Each new try processes
+    ``final.wav`` (the first pass's sound) again with the ceiling lowered by the measured
+    overshoot plus ``encoded_peak_step_db`` (the gain loop keeps the loudness on target) and
+    encodes only the sound, copying the picture; the result is checked as the join is."""
+    qa, settings = profile.qa, profile.render
+    check = EncodedPeak(qa.true_peak_max_dbtp, qa.clip_level_dbfs)
+    loudness.encoded = check
+    if loudness.method == "none":
+        check.note = "the mix is silent: no peaks to hold"
+        return rendered
+    timeout_s = _timeout(settings, [timeline_s])
+    ceiling = loudness.process_true_peak_dbtp
+    current = rendered
+    for attempt in range(1, settings.encoded_peak_passes + 1):
+        measured = measure_encoded(current, qa, timeout_s)
+        check.passes.append({"ceiling_dbtp": ceiling, **measured})
+        if encoded_within(measured, qa):
+            check.met = True
+            return current
+        if attempt == settings.encoded_peak_passes or measured["true_peak_dbtp"] is None:
+            break
+        ceiling = next_ceiling(ceiling, measured, qa, settings)
+        again = normalize(
+            work / "final.wav",
+            work / "final.retry.wav",
+            kind=kind,
+            qa=qa,
+            settings=settings,
+            samples=samples,
+            timeout_s=timeout_s,
+            cwd=work,
+            peak=ceiling,
+        )
+        if again.output_samples != samples:
+            raise _incomplete(
+                f"the sound processed again holds {again.output_samples} samples, not the "
+                f"timeline's {samples}",
+                "encoded-peak",
+            )
+        loudness.retried(again, settings)
+        remuxed = work / f"render.sound{attempt + 1}.{container}"
+        _remux_sound(
+            current,
+            work / "final.retry.wav",
+            codec,
+            container,
+            fps,
+            settings,
+            timeline_s,
+            remuxed,
+            work,
+            f"sound encode {attempt + 1}",
+        )
+        _check_output(remuxed, frames, Fraction(fps.den, fps.num))
+        if current != rendered:
+            current.unlink(missing_ok=True)
+        current = remuxed
+    check.met = False
+    last = check.passes[-1]
+    peak, clipped = last["true_peak_dbtp"], last["clipped_samples"]
+    shown = "not measured" if peak is None else f"{peak:.2f} dBTP"
+    check.note = (
+        f"after {len(check.passes)} encode(s) the encoded sound's true peak is {shown} "
+        f"(max {qa.true_peak_max_dbtp:g}) with {clipped} clipped sample(s), at a limiter ceiling "
+        f"of {last['ceiling_dbtp']:g} dBTP"
+    )
+    return current
+
+
 def _fusion_search_dirs(
     profile: Profile,
     media_root: Path | None,
@@ -1004,6 +1127,19 @@ def _render(
     for part in parts:
         part.unlink(missing_ok=True)
     _check_output(rendered_file, tl.total_frames, Fraction(plan.fps.den, plan.fps.num))
+    rendered_file = _hold_encoded_peak(
+        loudness,
+        rendered_file,
+        kind=plan.kind,
+        profile=profile,
+        codec=codec,
+        container=container,
+        fps=plan.fps,
+        samples=samples,
+        frames=tl.total_frames,
+        timeline_s=timeline_s,
+        work=work,
+    )
     rendered_file.chmod(0o644)  # as the pair writer's report (and S18's files) get
     try:
         qa = qa_check(
@@ -1074,6 +1210,20 @@ def _render(
                 }
             ]
             if loudness.warning
+            else []
+        )
+        + (
+            [
+                {
+                    "feature": "true_peak",
+                    "location": "loudness",
+                    "detail": loudness.encoded.note,
+                    "action": "the render could not hold the encoded sound under the true-peak "
+                    "maximum (no cut changes that): raise [render] encoded_peak_passes or "
+                    "encoded_peak_step_db, or limit the peaks by hand",
+                }
+            ]
+            if loudness.encoded is not None and loudness.encoded.met is False
             else []
         ),
         "lint_warnings": [{"rule": f.rule, "message": f.message} for f in warnings],

@@ -46,7 +46,12 @@ from aar.plan.stub import StubError, StubSource, build_stub
 from aar.qa.report import QAReport
 from aar.recipes.ccn import transcript as transcript_mod
 from aar.recipes.ccn.export_files import copy_out, export_root, safe_name
-from aar.recipes.ccn.faults import qa_failure_upstream, upstream_failure
+from aar.recipes.ccn.faults import (
+    ENCODED_PEAK_CHECKS,
+    encoded_peak_not_held,
+    qa_failure_upstream,
+    upstream_failure,
+)
 from aar.recipes.ccn.guide import artifact_get, build_guide
 from aar.recipes.ccn.handoff import NOTES_MIME, NOTES_SUFFIX, handoff_notes, refusal_lines
 from aar.recipes.ccn.params import CcnLongformParams, check_hub_file, media_root
@@ -578,6 +583,18 @@ def render_step(ctx: StepContext) -> StepOutput:
         failed = [r for r in gate.reasons if not r.passed]
         failing = [f"{r.name} ({r.detail})" for r in failed]
         stored = f"the render and its report are stored (artifacts {mp4_id}, {report_id})"
+        loud = report.get("loudness") or {}
+        if encoded_peak_not_held(loud) and ENCODED_PEAK_CHECKS & {r.name for r in failed}:
+            encoded = loud["encoded"]
+            raise StepFailure(
+                "qa_failed",
+                "the review render failed QA: " + "; ".join(failing) + "; the render could not "
+                f"hold the encoded sound under the true-peak maximum: {encoded.get('note')}",
+                f"{stored}; the encoder adds the overshoot, which no change to the cut removes, "
+                "so the failure is not put on the cut: raise [render] encoded_peak_passes or "
+                "encoded_peak_step_db in the rule profile and retry the render (recipe_retry "
+                "render), or export the plan (aar plan export) and render it in Resolve",
+            )
         # S19f: the cut's only when every failing check ran on the content and judged it; a
         # check that could not run (a timeout, a MediaError, incomplete) is not the plan's.
         if qa_failure_upstream(qa, [r.name for r in failed]):
@@ -616,7 +633,14 @@ def render_step(ctx: StepContext) -> StepOutput:
             "size_cap": SIZE_CAP_NOTE,
             "loudness": {
                 k: loudness.get(k)
-                for k in ("target_lufs", "output", "gain_db", "limiter_reduction_db", "warning")
+                for k in (
+                    "target_lufs",
+                    "output",
+                    "gain_db",
+                    "limiter_reduction_db",
+                    "warning",
+                    "encoded",
+                )
                 if k in loudness
             },
         },

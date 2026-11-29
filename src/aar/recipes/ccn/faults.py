@@ -105,6 +105,21 @@ def upstream_failure(code: str, details: Mapping[str, Any] | None = None) -> boo
     return False
 
 
+#: The QA checks a lossy encode's peaks fail: when the render reports that it could not hold the
+#: encoded sound under the true-peak maximum (:func:`encoded_peak_not_held`), these failing are
+#: the render's, not the cut's.
+ENCODED_PEAK_CHECKS = frozenset({"loudness", "clipping"})
+
+
+def encoded_peak_not_held(loudness: Mapping[str, Any] | None) -> bool:
+    """Whether the render report's ``loudness`` block says the render gave up holding the encoded
+    sound's true peak (``encoded.met`` is False after ``[render] encoded_peak_passes`` encodes):
+    the limiter's ceiling is the render's, and no change to the cut lowers what the encoder adds,
+    so a ``qa_failed`` on :data:`ENCODED_PEAK_CHECKS` is not marked upstream."""
+    encoded = (loudness or {}).get("encoded")
+    return isinstance(encoded, Mapping) and encoded.get("met") is False
+
+
 def qa_failure_upstream(report: QAReport, failing: Iterable[str]) -> bool:
     """Whether a ``qa_failed`` of the review render is the cut's: every failing required check
     (``failing``: the gate's failing check ids) ran on the content and judged it. A check that
@@ -148,12 +163,14 @@ def _true_peak_unmeasured(measured: Mapping[str, Any]) -> bool:
 
 
 __all__ = [
+    "ENCODED_PEAK_CHECKS",
     "JOIN_JUDGED_BY",
     "PLAN_LAYOUT_CODES",
     "QA_JUDGED_BY",
     "RENDER_PLAN_CODES",
     "RENDER_TOO_LARGE_PLAN_REASON",
     "STEP_PLAN_CODES",
+    "encoded_peak_not_held",
     "qa_failure_upstream",
     "upstream_failure",
 ]

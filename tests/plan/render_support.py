@@ -70,6 +70,9 @@ class Spec:
     drop: tuple[int, ...] = ()
     #: Seeded white noise (at ``tone_dbfs`` RMS) instead of a tone: sample-exact alignment checks.
     noise_seed: int | None = None
+    #: Times (seconds) of applause-like claps over the tone: 30 ms of seeded noise at 0.9 of full
+    #: scale, decaying in 4 ms. Limited, they are what a lossy encode overshoots on.
+    claps: tuple[float, ...] = ()
 
     def noise(self) -> np.ndarray:
         """The noise this spec's audio holds, (samples, channels) float32."""
@@ -78,6 +81,20 @@ class Spec:
         rng = np.random.default_rng(self.noise_seed)
         rms = 10 ** (self.tone_dbfs / 20)
         return (rng.standard_normal((n, self.channels)) * rms).astype(np.float32)
+
+    def tone_with_claps(self) -> np.ndarray:
+        """The tone with this spec's claps, (samples, channels) float32 (seed 0 for the claps)."""
+        n = round(Fraction(self.frames) / self.rate * SAMPLE_RATE)
+        t = np.arange(n) / SAMPLE_RATE
+        mono = 10 ** (self.tone_dbfs / 20) * np.sin(2 * np.pi * self.tone_hz * t)
+        rng = np.random.default_rng(0)
+        length = round(0.030 * SAMPLE_RATE)
+        decay = np.exp(-np.arange(length) / (0.004 * SAMPLE_RATE))
+        for at in self.claps:
+            i = round(at * SAMPLE_RATE)
+            part = mono[i : i + length]
+            part += 0.9 * rng.standard_normal(len(part)) * decay[: len(part)]
+        return np.repeat(mono[:, None], self.channels, axis=1).astype(np.float32)
 
     @property
     def block(self) -> tuple[int, int, int, int]:
@@ -125,8 +142,8 @@ def make_media(path: Path, spec: Spec) -> Path:
     cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}"]
     cmd += ["-r", f"{spec.rate.numerator}/{spec.rate.denominator}", "-i", "pipe:"]
     raw = staged.with_name(f"{staged.name}.f32")
-    if spec.audio and spec.noise_seed is not None:
-        spec.noise().tofile(raw)
+    if spec.audio and (spec.noise_seed is not None or spec.claps):
+        (spec.noise() if spec.noise_seed is not None else spec.tone_with_claps()).tofile(raw)
         cmd += ["-f", "f32le", "-ar", str(SAMPLE_RATE), "-ac", str(spec.channels), "-i", str(raw)]
         cmd += ["-map", "0:v", "-map", "1:a", "-c:a", "pcm_s24le"]
     elif spec.audio:
